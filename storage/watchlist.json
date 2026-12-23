@@ -1,0 +1,97 @@
+[
+  {
+    "code": "000001",
+    "name": "平安银行",
+    "added_at": "2026-12-23 19:56:34",
+    "rules": {
+      "enabled": true,
+      "buy_breakout_price": 11.8,
+      "buy_dip_price": 10.6,
+      "buy_min_pct_chg": 3.0,
+      "buy_min_volume_ratio": 1.6,
+      "buy_surge_enabled": false,
+      "buy_surge_pct": 3.0,
+      "buy_surge_vol_ratio": 1.8,
+      "sell_take_profit_price": 12.6,
+      "sell_stop_loss_price": 10.2,
+      "sell_max_drop_pct": 3.5,
+      "note": "主板蓝筹示例：突破 11.80 关注，跌破 10.20 止损"
+    }
+  },
+  {
+    "code": "600519",
+    "name": "贵州茅台",
+    "added_at": "2026-12-23 19:56:34",
+    "rules": {
+      "enabled": true,
+      "buy_breakout_price": 1560.0,
+      "buy_dip_price": 1450.0,
+      "buy_min_pct_chg": 2.5,
+      "buy_min_volume_ratio": null,
+      "buy_surge_enabled": false,
+      "buy_surge_pct": 3.0,
+      "buy_surge_vol_ratio": 1.8,
+      "sell_take_profit_price": 1680.0,
+      "sell_stop_loss_price": 1410.0,
+      "sell_max_drop_pct": 3.0,
+      "note": "白酒核心权重：回踩 1450 低吸观察"
+    }
+  },
+  {
+    "code": "300750",
+    "name": "宁德时代",
+    "added_at": "2026-12-23 19:56:34",
+    "rules": {
+      "enabled": true,
+      "buy_breakout_price": 255.0,
+      "buy_dip_price": 235.0,
+      "buy_min_pct_chg": null,
+      "buy_min_volume_ratio": null,
+      "buy_surge_enabled": true,
+      "buy_surge_pct": 3.0,
+      "buy_surge_vol_ratio": 1.5,
+      "sell_take_profit_price": 285.0,
+      "sell_stop_loss_price": 228.0,
+      "sell_max_drop_pct": 4.5,
+      "note": "创业板新能源龙头：关注放量拉升突破信号"
+    }
+  },
+  {
+    "code": "002594",
+    "name": "比亚迪",
+    "added_at": "2026-12-23 19:56:34",
+    "rules": {
+      "enabled": true,
+      "buy_breakout_price": 292.0,
+      "buy_dip_price": 268.0,
+      "buy_min_pct_chg": null,
+      "buy_min_volume_ratio": 1.8,
+      "buy_surge_enabled": false,
+      "buy_surge_pct": 3.0,
+      "buy_surge_vol_ratio": 1.8,
+      "sell_take_profit_price": 318.0,
+      "sell_stop_loss_price": 258.0,
+      "sell_max_drop_pct": 4.0,
+      "note": "新能源汽车核心标的"
+    }
+  },
+  {
+    "code": "688981",
+    "name": "中芯国际",
+    "added_at": "2026-12-23 19:56:34",
+    "rules": {
+      "enabled": true,
+      "buy_breakout_price": 91.5,
+      "buy_dip_price": 82.0,
+      "buy_min_pct_chg": null,
+      "buy_min_volume_ratio": null,
+      "buy_surge_enabled": true,
+      "buy_surge_pct": 4.0,
+      "buy_surge_vol_ratio": 1.8,
+      "sell_take_profit_price": 105.0,
+      "sell_stop_loss_price": 78.0,
+      "sell_max_drop_pct": 5.0,
+      "note": "科创板半导体弹性标的（±20% 涨跌幅）"
+    }
+  }
+]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A股量化研究与回测系统 — Streamlit + Plotly 中文交互式 Web 界面。
+"""A股选股、盘中盯盘与买卖信号提醒系统 — Streamlit + Plotly 中文交互式 Web 应用。
 
 启动命令：
     streamlit run app.py
@@ -7,14 +7,10 @@
 
 from __future__ import annotations
 
-import copy
-import datetime as dt
 import hmac
-import math
-import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
@@ -23,55 +19,30 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backtest.engine import AShareBacktestEngine
-from backtest.models import BacktestResult
-from backtest.rules import get_board_type, get_limit_pct
-from config.loader import SymbolSpec, SystemConfig, load_config
-from data.manager import DataManager, UpdateStats
-from report.charts import (
-    ALERT_RULE_CN,
-    REJECT_REASON_CN,
-    build_equity_and_drawdown_figure,
-    build_risk_summary_figure,
-    build_stock_kline_figure,
+from data.storage import SQLiteMarketStore
+from monitor.charts import build_recent_bars_fallback, build_watchlist_trend_figure
+from monitor.engine import SignalMonitorEngine
+from monitor.models import AlertEvent, SignalRule, WatchlistItem
+from monitor.store import WatchlistStore
+from report.backtest_view import render_auxiliary_backtest_tab
+from screener.filters import (
+    ALL_BOARDS,
+    SORT_FIELD_LABELS,
+    ScreenerCriteria,
+    apply_screener_filters,
 )
-from report.metrics import compute_performance_metrics
-from strategy import create_strategy
+from screener.snapshot import MarketSnapshotManager, SnapshotResult
 
-# 常见 A股股票与指数参考名称（用于手动输入代码时友好展示）
-KNOWN_STOCK_NAMES: Dict[str, str] = {
-    "000001": "平安银行",
-    "600519": "贵州茅台",
-    "300750": "宁德时代",
-    "600036": "招商银行",
-    "000858": "五粮液",
-    "002594": "比亚迪",
-    "601318": "中国平安",
-    "688981": "中芯国际",
-    "000333": "美的集团",
-    "600900": "长江电力",
-}
+STORAGE_DIR = PROJECT_ROOT / "storage"
+WATCHLIST_PATH = STORAGE_DIR / "watchlist.json"
+ALERTS_PATH = STORAGE_DIR / "signal_alerts.json"
+MARKET_DB_PATH = STORAGE_DIR / "market_data.db"
 
-BENCHMARK_PRESETS: Dict[str, str] = {
-    "000300": "沪深300",
-    "000905": "中证500",
-    "000001": "上证指数",
-    "399006": "创业板指",
-    "000016": "上证50",
-}
-
-BOARD_NAME_CN: Dict[str, str] = {
-    "MAIN": "主板 ±10%",
-    "CHINEXT": "创业板 ±20%",
-    "STAR": "科创板 ±20%",
-    "ST": "ST ±5%",
-    "BSE": "北交所 ±30%",
-}
-
-SOURCE_LABELS: Dict[str, str] = {
-    "auto": "AkShare（优先实时/缓存，异常降级模拟）",
-    "akshare": "AkShare（强制实时/本地缓存）",
-    "mock": "内置模拟 A股数据（离线快速验证）",
+REFRESH_INTERVAL_OPTIONS: Dict[str, int] = {
+    "1 分钟": 60,
+    "2 分钟": 120,
+    "3 分钟": 180,
+    "5 分钟": 300,
 }
 
 
@@ -80,64 +51,90 @@ def _inject_custom_css() -> None:
         """
         <style>
         .block-container {
-            padding-top: 1.4rem;
+            padding-top: 1.25rem;
             padding-bottom: 2.2rem;
-            max-width: 1420px;
+            max-width: 1460px;
         }
         .hero-header {
-            background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #1d4ed8 100%);
+            background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #1d4ed8 100%);
             color: #ffffff;
-            padding: 1.25rem 1.55rem;
+            padding: 1.15rem 1.5rem;
             border-radius: 14px;
-            margin-bottom: 1.15rem;
+            margin-bottom: 1rem;
             box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
         }
         .hero-title {
-            font-size: 1.55rem;
+            font-size: 1.5rem;
             font-weight: 700;
             margin: 0 0 0.35rem 0;
-            letter-spacing: 0.3px;
         }
-        .hero-subtitle {
-            font-size: 0.92rem;
+        .hero-sub {
+            font-size: 0.9rem;
             color: #dbeafe;
             margin: 0;
         }
-        .pill-row {
+        .status-row {
             margin-top: 0.65rem;
             display: flex;
             flex-wrap: wrap;
-            gap: 0.45rem;
+            gap: 0.5rem;
+            align-items: center;
         }
-        .pill {
+        .badge {
             display: inline-block;
-            padding: 0.18rem 0.62rem;
+            padding: 0.2rem 0.65rem;
             border-radius: 999px;
-            font-size: 0.78rem;
-            font-weight: 500;
-            background: rgba(255, 255, 255, 0.16);
+            font-size: 0.8rem;
+            font-weight: 600;
+        }
+        .badge-live { background: #16a34a; color: #ffffff; }
+        .badge-cache { background: #d97706; color: #ffffff; }
+        .badge-mock { background: #0284c7; color: #ffffff; }
+        .badge-meta {
+            background: rgba(255,255,255,0.16);
             color: #f8fafc;
-            border: 1px solid rgba(255, 255, 255, 0.24);
+            border: 1px solid rgba(255,255,255,0.25);
+        }
+        .signal-banner-buy {
+            background: #fef2f2;
+            border-left: 5px solid #dc2626;
+            color: #991b1b;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            margin-bottom: 0.75rem;
+            font-size: 0.92rem;
+        }
+        .signal-banner-sell {
+            background: #f0fdf4;
+            border-left: 5px solid #16a34a;
+            color: #166534;
+            padding: 0.75rem 1rem;
+            border-radius: 8px;
+            margin-bottom: 0.75rem;
+            font-size: 0.92rem;
+        }
+        .alert-card-buy {
+            border-left: 4px solid #dc2626;
+            background: #fff5f5;
+            border-radius: 8px;
+            padding: 0.65rem 0.9rem;
+            margin-bottom: 0.5rem;
+            font-size: 0.88rem;
+        }
+        .alert-card-sell {
+            border-left: 4px solid #16a34a;
+            background: #f0fdf4;
+            border-radius: 8px;
+            padding: 0.65rem 0.9rem;
+            margin-bottom: 0.5rem;
+            font-size: 0.88rem;
         }
         div[data-testid="stMetric"] {
-            background-color: #ffffff;
+            background: #ffffff;
             border: 1px solid #e2e8f0;
             border-radius: 12px;
-            padding: 0.75rem 0.95rem;
+            padding: 0.7rem 0.9rem;
             box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
-        }
-        div[data-testid="stMetricLabel"] p {
-            font-size: 0.84rem !important;
-            color: #475569 !important;
-            font-weight: 600 !important;
-        }
-        div[data-testid="stMetricValue"] {
-            font-size: 1.45rem !important;
-            font-weight: 700 !important;
-            color: #0f172a !important;
-        }
-        section[data-testid="stSidebar"] {
-            background-color: #f8fafc;
         }
         </style>
         """,
@@ -145,83 +142,8 @@ def _inject_custom_css() -> None:
     )
 
 
-@st.cache_resource(show_spinner=False)
-def _load_default_config() -> SystemConfig:
-    return load_config(PROJECT_ROOT / "config" / "settings.yaml")
-
-
-def _parse_manual_symbols(raw_text: str, existing_map: Dict[str, SymbolSpec]) -> Tuple[List[SymbolSpec], List[str]]:
-    """解析用户手动输入的 A股代码（支持逗号/空格/换行分隔，及 ST:000001 前缀）。"""
-    specs: List[SymbolSpec] = []
-    invalid: List[str] = []
-    if not raw_text.strip():
-        return specs, invalid
-
-    tokens = [t.strip() for t in re.split(r"[,，;\s]+", raw_text.strip()) if t.strip()]
-    for token in tokens:
-        is_st = False
-        code_part = token
-        if token.upper().startswith(("ST:", "*ST:")):
-            is_st = True
-            code_part = token.split(":", 1)[1].strip()
-        if not re.fullmatch(r"\d{6}", code_part):
-            invalid.append(token)
-            continue
-        if code_part in existing_map:
-            base = existing_map[code_part]
-            specs.append(SymbolSpec(code=code_part, name=base.name, is_st=base.is_st or is_st))
-        else:
-            name = KNOWN_STOCK_NAMES.get(code_part, f"{'ST' if is_st else ''}标的{code_part}")
-            specs.append(SymbolSpec(code=code_part, name=name, is_st=is_st))
-    return specs, invalid
-
-
-def _build_runtime_config(base_cfg: SystemConfig, params: Dict[str, Any]) -> SystemConfig:
-    """根据侧边栏表单参数组装完整 SystemConfig（不修改全局默认配置对象）。"""
-    cfg = copy.deepcopy(base_cfg)
-    cfg.symbols = [
-        SymbolSpec(code=s["code"], name=s["name"], is_st=bool(s["is_st"]))
-        for s in params["symbols"]
-    ]
-    cfg.benchmark.code = params["benchmark_code"]
-    cfg.benchmark.name = params["benchmark_name"]
-
-    cfg.data.source = params["data_source"]
-    cfg.data.start_date = params["start_date"]
-    cfg.data.end_date = params["end_date"]
-
-    cfg.backtest.start_date = params["start_date"]
-    cfg.backtest.end_date = params["end_date"]
-    cfg.backtest.initial_cash = float(params["initial_cash"])
-    cfg.backtest.limit_check_mode = params["limit_check_mode"]
-
-    cfg.strategy.name = "ma_volume"
-    cfg.strategy.params = {
-        "fast_window": int(params["fast_window"]),
-        "slow_window": int(params["slow_window"]),
-        "enable_volume_filter": bool(params["enable_volume_filter"]),
-        "volume_window": int(params["volume_window"]),
-        "volume_ratio": float(params["volume_ratio"]),
-    }
-
-    cfg.costs.buy_commission_rate = float(params["commission_rate"])
-    cfg.costs.sell_commission_rate = float(params["commission_rate"])
-    cfg.costs.min_commission = float(params["min_commission"])
-    cfg.costs.stamp_duty_rate = float(params["stamp_duty_rate"])
-    cfg.costs.transfer_fee_rate = float(params["transfer_fee_rate"])
-    cfg.costs.slippage_bps = float(params["slippage_bps"])
-
-    cfg.risk.max_single_position_pct = float(params["max_single_position_pct"])
-    cfg.risk.max_total_position_pct = float(params["max_total_position_pct"])
-    cfg.risk.stop_loss_pct = float(params["stop_loss_pct"])
-    cfg.risk.trailing_stop_pct = float(params["trailing_stop_pct"])
-    cfg.risk.trailing_stop_activation_pct = float(params["trailing_stop_activation_pct"])
-    cfg.risk.max_drawdown_circuit_breaker = float(params["max_drawdown_circuit_breaker"])
-    return cfg
-
-
 def _get_configured_password() -> Optional[str]:
-    """安全读取 Streamlit Secrets 中的可选 APP_PASSWORD（未配置 secrets.toml 时不报错）。"""
+    """安全读取 Streamlit Secrets 中的可选 APP_PASSWORD（无 secrets.toml 时不报错）。"""
     try:
         raw = st.secrets.get("APP_PASSWORD", "")
     except Exception:
@@ -231,11 +153,10 @@ def _get_configured_password() -> Optional[str]:
 
 
 def _require_optional_password() -> bool:
-    """若配置了 APP_PASSWORD 则渲染中文密码验证界面；返回当前是否开启了密码保护。"""
+    """若配置了 APP_PASSWORD 则显示中文密码校验页；返回当前是否开启了密码保护。"""
     expected = _get_configured_password()
     if not expected:
         return False
-
     if st.session_state.get("authenticated", False):
         return True
 
@@ -245,662 +166,655 @@ def _require_optional_password() -> bool:
             """
             <div class="hero-header" style="margin-top: 2.5rem;">
                 <div class="hero-title">🔐 访问验证</div>
-                <p class="hero-subtitle">A股量化研究与回测平台已启用密码保护，请输入访问密码继续。</p>
+                <p class="hero-sub">A股选股与盘中盯盘提醒系统已开启密码保护，请输入访问密码。</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        with st.form("login_form", clear_on_submit=False):
+        with st.form("login_form"):
             entered = st.text_input("访问密码", type="password", placeholder="请输入 APP_PASSWORD")
-            submitted = st.form_submit_button("进入看板", type="primary", width="stretch")
-
+            submitted = st.form_submit_button("进入系统", type="primary", width="stretch")
         if submitted:
             if hmac.compare_digest(entered, expected):
                 st.session_state["authenticated"] = True
                 st.rerun()
             else:
                 st.error("密码不正确，请检查后重试。")
-        st.caption("提示：如需关闭密码保护，请在 Streamlit Cloud 的 App settings -> Secrets 中移除 APP_PASSWORD。")
+        st.caption("提示：在 Streamlit Cloud 的 App settings -> Secrets 移除 APP_PASSWORD 即可恢复免密访问。")
     st.stop()
 
 
-@st.cache_data(show_spinner=False, ttl=1800)
-def _run_cached_backtest(
-    params_key: Dict[str, Any],
-    cache_version: int,
-) -> Tuple[BacktestResult, Dict[str, Any], str]:
-    """缓存化的端到端回测执行：优先读取本地 SQLite 缓存，网络异常时友好降级。"""
-    del cache_version  # 用于点击“更新本地数据”后触发缓存失效
-    base_cfg = _load_default_config()
-    cfg = _build_runtime_config(base_cfg, params_key)
-
-    dm = DataManager(cfg)
-    source_used, stock_data, benchmark_df = dm.load_market_data(
-        source_override=cfg.data.source,
-        start_date=cfg.backtest.start_date,
-        end_date=cfg.backtest.end_date,
-        auto_update=True,
-    )
-
-    strategy = create_strategy(cfg.strategy.name, cfg.strategy.params)
-    engine = AShareBacktestEngine(
-        config=cfg,
-        strategy=strategy,
-        console_alerts=False,
-    )
-    result = engine.run(
-        stock_data=stock_data,
-        benchmark_df=benchmark_df,
-        data_source_used=source_used,
-    )
-    metrics = compute_performance_metrics(
-        result=result,
-        risk_free_rate=cfg.report.risk_free_rate,
-        trading_days_per_year=cfg.report.trading_days_per_year,
-    )
-    return result, metrics, dm.last_notice
-
-
-def _execute_data_update(
-    cfg: SystemConfig, force_refresh: bool = False
-) -> Tuple[str, List[UpdateStats], str]:
-    """执行增量数据更新（直接复用 DataManager，并返回友好降级提示）。"""
-    dm = DataManager(cfg)
-    src, stats = dm.update_all(
-        source_override=cfg.data.source,
-        start_date=cfg.backtest.start_date,
-        end_date=cfg.backtest.end_date,
-        force_refresh=force_refresh,
-    )
-    return src, stats, dm.last_notice
-
-
-def _render_sidebar(default_cfg: SystemConfig) -> Tuple[Dict[str, Any], bool, bool, bool]:
-    """渲染左侧中文参数配置栏并返回参数字典与按钮触发状态。"""
-    st.sidebar.markdown("## ⚙️ 策略与回测参数")
-    st.sidebar.caption("初始默认值自动读取自 `config/settings.yaml`")
-
-    # 1. 数据设置
-    st.sidebar.markdown("### 1. 数据设置")
-    source_options = ["auto", "akshare", "mock"]
-    default_src_idx = source_options.index(default_cfg.data.source) if default_cfg.data.source in source_options else 0
-    data_source = st.sidebar.selectbox(
-        "数据源模式",
-        options=source_options,
-        index=default_src_idx,
-        format_func=lambda k: SOURCE_LABELS[k],
-        help="推荐使用自动模式：优先使用 AkShare 真实 A股前复权数据并缓存至 SQLite，网络受限时自动切换模拟数据。",
-    )
-
-    pool_map = {s.code: s for s in default_cfg.symbols}
-    pool_codes = [s.code for s in default_cfg.symbols]
-    selected_codes = st.sidebar.multiselect(
-        "标的池勾选（A股代码）",
-        options=pool_codes,
-        default=pool_codes,
-        format_func=lambda c: (
-            f"{c} {pool_map[c].name} ({BOARD_NAME_CN[get_board_type(c, pool_map[c].is_st)]})"
-        ),
-    )
-
-    manual_input = st.sidebar.text_input(
-        "手动补充 A股代码（可选）",
-        value="",
-        placeholder="如 600036, 688981 或 ST:000001",
-        help="支持 6 位 A股代码，逗号或空格分隔；如需标记为 ST 股（±5% 涨跌停），请加 ST: 前缀。",
-    )
-
-    bench_preset_options = list(BENCHMARK_PRESETS.keys()) + ["custom"]
-    default_bench = default_cfg.benchmark.code
-    bench_idx = bench_preset_options.index(default_bench) if default_bench in BENCHMARK_PRESETS else len(bench_preset_options) - 1
-    bench_choice = st.sidebar.selectbox(
-        "业绩基准指数",
-        options=bench_preset_options,
-        index=bench_idx,
-        format_func=lambda k: "自定义指数代码" if k == "custom" else f"{k} {BENCHMARK_PRESETS[k]}",
-    )
-    if bench_choice == "custom":
-        benchmark_code = st.sidebar.text_input("自定义基准代码（6位）", value=default_bench).strip().zfill(6)
-        benchmark_name = BENCHMARK_PRESETS.get(benchmark_code, f"指数 {benchmark_code}")
-    else:
-        benchmark_code = bench_choice
-        benchmark_name = BENCHMARK_PRESETS[bench_choice]
-
-    col_d1, col_d2 = st.sidebar.columns(2)
-    default_start = dt.date.fromisoformat(default_cfg.backtest.start_date)
-    default_end = dt.date.fromisoformat(default_cfg.backtest.end_date)
-    start_date_val = col_d1.date_input("开始日期", value=default_start)
-    end_date_val = col_d2.date_input("结束日期", value=default_end)
-
-    initial_cash = st.sidebar.number_input(
-        "初始资金（元）",
-        min_value=10_000.0,
-        max_value=100_000_000.0,
-        value=float(default_cfg.backtest.initial_cash),
-        step=100_000.0,
-        format="%.0f",
-    )
-
-    # 2. 策略参数
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("### 2. 策略参数（双均线 + 量能过滤）")
-    col_ma1, col_ma2 = st.sidebar.columns(2)
-    fast_window = col_ma1.number_input(
-        "快线周期 (日)",
-        min_value=2,
-        max_value=120,
-        value=int(default_cfg.strategy.params.get("fast_window", 10)),
-        step=1,
-    )
-    slow_window = col_ma2.number_input(
-        "慢线周期 (日)",
-        min_value=5,
-        max_value=250,
-        value=int(default_cfg.strategy.params.get("slow_window", 30)),
-        step=1,
-    )
-
-    enable_volume_filter = st.sidebar.toggle(
-        "启用成交量放量过滤",
-        value=bool(default_cfg.strategy.params.get("enable_volume_filter", True)),
-        help="开启后，金叉当日成交量需达到过去均量的指定倍数才触发买入信号。",
-    )
-    col_v1, col_v2 = st.sidebar.columns(2)
-    volume_window = col_v1.number_input(
-        "均量周期 (日)",
-        min_value=3,
-        max_value=120,
-        value=int(default_cfg.strategy.params.get("volume_window", 20)),
-        step=1,
-        disabled=not enable_volume_filter,
-    )
-    volume_ratio = col_v2.number_input(
-        "放量倍数",
-        min_value=0.5,
-        max_value=5.0,
-        value=float(default_cfg.strategy.params.get("volume_ratio", 1.1)),
-        step=0.1,
-        format="%.2f",
-        disabled=not enable_volume_filter,
-    )
-
-    # 3. 交易成本与风控参数
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("### 3. 交易成本与风控参数")
-    col_c1, col_c2 = st.sidebar.columns(2)
-    commission_bp = col_c1.number_input(
-        "佣金率 (万分之)",
-        min_value=0.0,
-        max_value=30.0,
-        value=round(default_cfg.costs.buy_commission_rate * 10000.0, 2),
-        step=0.5,
-        format="%.2f",
-        help="例如 2.50 表示万分之2.5（0.025%）。",
-    )
-    min_commission = col_c2.number_input(
-        "最低佣金 (元)",
-        min_value=0.0,
-        max_value=50.0,
-        value=float(default_cfg.costs.min_commission),
-        step=1.0,
-        format="%.1f",
-    )
-
-    col_c3, col_c4 = st.sidebar.columns(2)
-    stamp_duty_pct = col_c3.number_input(
-        "卖出印花税 (%)",
-        min_value=0.0,
-        max_value=0.50,
-        value=round(default_cfg.costs.stamp_duty_rate * 100.0, 3),
-        step=0.01,
-        format="%.3f",
-        help="A股仅卖出收取印花税，当前默认 0.05%。",
-    )
-    slippage_bps = col_c4.number_input(
-        "单边滑点 (bps)",
-        min_value=0.0,
-        max_value=100.0,
-        value=float(default_cfg.costs.slippage_bps),
-        step=1.0,
-        format="%.1f",
-        help="1 bps = 0.01%，5 bps 表示买入上浮 0.05%、卖出下浮 0.05%。",
-    )
-
-    max_single_pct = st.sidebar.slider(
-        "单票最大仓位上限 (%)",
-        min_value=10,
-        max_value=100,
-        value=int(round(default_cfg.risk.max_single_position_pct * 100)),
-        step=5,
-    )
-    col_r1, col_r2 = st.sidebar.columns(2)
-    stop_loss_pct = col_r1.number_input(
-        "固定止损 (%)",
-        min_value=0.0,
-        max_value=50.0,
-        value=round(default_cfg.risk.stop_loss_pct * 100.0, 1),
-        step=1.0,
-        format="%.1f",
-        help="设为 0 表示关闭固定止损。",
-    )
-    trailing_stop_pct = col_r2.number_input(
-        "移动止盈 (%)",
-        min_value=0.0,
-        max_value=50.0,
-        value=round(default_cfg.risk.trailing_stop_pct * 100.0, 1),
-        step=1.0,
-        format="%.1f",
-        help="持仓盈利后自高点回撤达到该比例时触发止盈，设为 0 表示关闭。",
-    )
-
-    with st.sidebar.expander("高级风控与撮合设置", expanded=False):
-        max_total_pct = st.slider(
-            "组合总仓位上限 (%)",
-            min_value=20,
-            max_value=100,
-            value=int(round(default_cfg.risk.max_total_position_pct * 100)),
-            step=5,
-        )
-        trailing_act_pct = st.number_input(
-            "移动止盈激活盈利门槛 (%)",
-            min_value=0.0,
-            max_value=50.0,
-            value=round(default_cfg.risk.trailing_stop_activation_pct * 100.0, 1),
-            step=1.0,
-            format="%.1f",
-        )
-        circuit_breaker_pct = st.number_input(
-            "组合最大回撤熔断阈值 (%)",
-            min_value=5.0,
-            max_value=60.0,
-            value=round(default_cfg.risk.max_drawdown_circuit_breaker * 100.0, 1),
-            step=1.0,
-            format="%.1f",
-        )
-        limit_check_mode = st.selectbox(
-            "涨跌停拦截判定模式",
-            options=["open", "open_or_close"],
-            index=0 if default_cfg.backtest.limit_check_mode == "open" else 1,
-            format_func=lambda m: (
-                "仅按开盘价涨跌停判定（默认）" if m == "open" else "开盘或收盘任一涨跌停均限制（更保守）"
-            ),
-        )
-        transfer_fee_bp = st.number_input(
-            "过户费率 (万分之)",
-            min_value=0.0,
-            max_value=5.0,
-            value=round(default_cfg.costs.transfer_fee_rate * 10000.0, 2),
-            step=0.05,
-            format="%.2f",
-        )
-        force_refresh = st.checkbox(
-            "更新数据时强制全量重拉（除权复权校准）",
-            value=False,
-        )
-
-    # 汇总标的列表
-    manual_specs, invalid_tokens = _parse_manual_symbols(manual_input, pool_map)
-    if invalid_tokens:
-        st.sidebar.warning(f"以下输入不是有效的 6 位 A股代码，已忽略：{', '.join(invalid_tokens)}")
-
-    combined_symbols: List[Dict[str, Any]] = []
-    seen = set()
-    for code in selected_codes:
-        spec = pool_map[code]
-        seen.add(code)
-        combined_symbols.append({"code": spec.code, "name": spec.name, "is_st": spec.is_st})
-    for spec in manual_specs:
-        if spec.code not in seen:
-            seen.add(spec.code)
-            combined_symbols.append({"code": spec.code, "name": spec.name, "is_st": spec.is_st})
-
-    # 4. 操作按钮
-    st.sidebar.markdown("---")
-    btn_update = st.sidebar.button("🔄 更新本地数据", width="stretch")
-    btn_run = st.sidebar.button("🚀 开始回测", type="primary", width="stretch")
-
-    params: Dict[str, Any] = {
-        "data_source": data_source,
-        "symbols": combined_symbols,
-        "benchmark_code": benchmark_code,
-        "benchmark_name": benchmark_name,
-        "start_date": start_date_val.strftime("%Y-%m-%d"),
-        "end_date": end_date_val.strftime("%Y-%m-%d"),
-        "initial_cash": float(initial_cash),
-        "fast_window": int(fast_window),
-        "slow_window": int(slow_window),
-        "enable_volume_filter": bool(enable_volume_filter),
-        "volume_window": int(volume_window),
-        "volume_ratio": float(volume_ratio),
-        "commission_rate": commission_bp / 10000.0,
-        "min_commission": float(min_commission),
-        "stamp_duty_rate": stamp_duty_pct / 100.0,
-        "transfer_fee_rate": transfer_fee_bp / 10000.0,
-        "slippage_bps": float(slippage_bps),
-        "max_single_position_pct": max_single_pct / 100.0,
-        "max_total_position_pct": max_total_pct / 100.0,
-        "stop_loss_pct": stop_loss_pct / 100.0,
-        "trailing_stop_pct": trailing_stop_pct / 100.0,
-        "trailing_stop_activation_pct": trailing_act_pct / 100.0,
-        "max_drawdown_circuit_breaker": circuit_breaker_pct / 100.0,
-        "limit_check_mode": limit_check_mode,
-    }
-    return params, btn_update, btn_run, force_refresh
-
-
-def _validate_params(params: Dict[str, Any]) -> str | None:
-    if not params["symbols"]:
-        return "请至少勾选或输入 1 只有效的 6 位 A股股票代码。"
-    if not re.fullmatch(r"\d{6}", str(params["benchmark_code"])):
-        return "业绩基准指数代码必须为 6 位数字（例如 000300）。"
-    if params["start_date"] >= params["end_date"]:
-        return "回测开始日期必须早于结束日期。"
-    if params["fast_window"] >= params["slow_window"]:
-        return f"快线周期（{params['fast_window']}日）必须小于慢线周期（{params['slow_window']}日）。"
-    return None
-
-
-def _render_kpi_cards(metrics: Dict[str, Any], benchmark_name: str) -> None:
-    """顶部 9 项核心 KPI 指标卡片。"""
-    pl_val = metrics["profit_loss_ratio"]
-    pl_str = "∞" if (isinstance(pl_val, float) and math.isinf(pl_val)) else f"{pl_val:.2f}"
-
-    row1 = st.columns(5)
-    row1[0].metric(
-        "总收益率",
-        f"{metrics['total_return'] * 100:+.2f}%",
-        delta=f"期末 ¥{metrics['final_equity']:,.0f}",
-        delta_color="off",
-        help="回测区间结束时总资产相对初始资金的累计收益率。",
-    )
-    row1[1].metric(
-        "年化收益率",
-        f"{metrics['annual_return'] * 100:+.2f}%",
-        delta=f"年化波动 {metrics['annual_volatility'] * 100:.2f}%",
-        delta_color="off",
-        help="按每年 252 个交易日折算的复合年化收益率（CAGR）。",
-    )
-    row1[2].metric(
-        f"基准收益率 ({benchmark_name})",
-        f"{metrics['benchmark_total_return'] * 100:+.2f}%",
-        delta=f"基准年化 {metrics['benchmark_annual_return'] * 100:+.2f}%",
-        delta_color="off",
-        help="同期业绩基准指数（默认沪深300）的累计收益率。",
-    )
-    row1[3].metric(
-        "超额收益",
-        f"{metrics['excess_total_return'] * 100:+.2f}%",
-        delta="跑赢基准" if metrics["excess_total_return"] >= 0 else "跑输基准",
-        delta_color="inverse" if metrics["excess_total_return"] < 0 else "normal",
-        help="策略总收益率减去同期基准总收益率。",
-    )
-    row1[4].metric(
-        "最大回撤",
-        f"-{metrics['max_drawdown'] * 100:.2f}%",
-        delta=f"{metrics['max_drawdown_start']} ~ {metrics['max_drawdown_end']}",
-        delta_color="off",
-        help="回测期内净值从历史峰值回落的最大幅度及对应区间。",
-    )
-
-    row2 = st.columns(4)
-    row2[0].metric(
-        "夏普比率",
-        f"{metrics['sharpe_ratio']:.2f}",
-        delta=f"卡玛比率 {metrics['calmar_ratio']:.2f}",
-        delta_color="off",
-        help="单位总风险获得的超额年化收益（无风险利率默认 2%）。",
-    )
-    row2[1].metric(
-        "胜率",
-        f"{metrics['win_rate'] * 100:.2f}%",
-        delta=f"{metrics['win_count']} 盈 / {metrics['loss_count']} 亏",
-        delta_color="off",
-        help="已平仓（卖出）交易中实现正收益笔数占比。",
-    )
-    row2[2].metric(
-        "盈亏比",
-        pl_str,
-        delta=f"均盈 ¥{metrics['avg_win_pnl']:,.0f} / 均亏 ¥{metrics['avg_loss_pnl']:,.0f}",
-        delta_color="off",
-        help="平均单笔盈利金额与平均单笔亏损金额的比值。",
-    )
-    row2[3].metric(
-        "总成交笔数",
-        f"{metrics['total_executions']} 笔",
-        delta=f"买 {metrics['buy_count']} / 卖 {metrics['closed_trades']}",
-        delta_color="off",
-        help="回测期内通过全部 A股规则校验后实际撮合成交的买卖总笔数。",
+@st.cache_resource(show_spinner=False)
+def _get_managers() -> tuple[MarketSnapshotManager, WatchlistStore, SignalMonitorEngine]:
+    return (
+        MarketSnapshotManager(STORAGE_DIR),
+        WatchlistStore(WATCHLIST_PATH, ALERTS_PATH, seed_defaults=True),
+        SignalMonitorEngine(),
     )
 
 
-def _render_tab_equity(result: BacktestResult, metrics: Dict[str, Any], params: Dict[str, Any]) -> None:
-    col_opt1, col_opt2 = st.columns([2, 5])
-    mode = col_opt1.radio(
-        "纵轴展示模式",
-        options=["归一化净值 (起点=1.00)", "累计收益率 (%)"],
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    show_pct = mode == "累计收益率 (%)"
-
-    bench_label = f"{params['benchmark_name']} ({params['benchmark_code']})"
-    fig = build_equity_and_drawdown_figure(
-        result=result,
-        benchmark_label=bench_label,
-        show_return_pct=show_pct,
-    )
-    st.plotly_chart(fig, width="stretch")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.info(f"**日均股票仓位**：{metrics['avg_position_ratio'] * 100:.2f}%")
-    c2.info(f"**交易税费合计**：¥{metrics['total_fees']:,.2f}（佣金 ¥{metrics['total_commission']:,.2f} / 印花税 ¥{metrics['total_stamp_duty']:,.2f}）")
-    c3.info(f"**估算滑点损耗**：¥{metrics['total_slippage']:,.2f}")
-    c4.info(f"**交易天数**：{metrics['trading_days']} 个交易日（{metrics['start_date']} ~ {metrics['end_date']}）")
+@st.cache_data(show_spinner=False, ttl=300)
+def _load_full_market_snapshot(mode: str, refresh_nonce: int, force_live: bool) -> SnapshotResult:
+    """缓存全市场行情快照，避免每次滑块交互重复请求网络。"""
+    snap_mgr, _, _ = _get_managers()
+    if force_live and mode != "mock":
+        return snap_mgr.get_market_snapshot(mode="live", prefer_cache_first=False, tick_salt=refresh_nonce)
+    return snap_mgr.get_market_snapshot(mode=mode, prefer_cache_first=True, tick_salt=refresh_nonce)
 
 
-def _render_tab_kline(result: BacktestResult, params: Dict[str, Any]) -> None:
-    symbol_items = params["symbols"]
-    symbol_map = {s["code"]: s for s in symbol_items}
-    available_codes = [s["code"] for s in symbol_items if s["code"] in result.prepared_data]
+def _load_stock_history_for_chart(code: str, quote: Optional[dict]) -> tuple[pd.DataFrame, bool]:
+    """优先从本地 SQLite 历史日线缓存读取标的近期 K 线，缺失时围绕实时价生成参考走势。"""
+    if MARKET_DB_PATH.exists():
+        store = SQLiteMarketStore(MARKET_DB_PATH)
+        for src in ("akshare", "mock"):
+            df = store.load_bars(code, asset_type="stock", adjust="qfq", source=src)
+            if not df.empty and len(df) >= 15:
+                return df.tail(90).reset_index(drop=True), (src == "mock")
 
-    if not available_codes:
-        st.warning("当前回测结果中没有可供展示的个股行情数据。")
+    spot_p = float(quote.get("price", 0.0) or 0.0) if quote else 10.0
+    spot_o = float(quote.get("open", 0.0) or 0.0) if quote else 0.0
+    spot_h = float(quote.get("high", 0.0) or 0.0) if quote else 0.0
+    spot_l = float(quote.get("low", 0.0) or 0.0) if quote else 0.0
+    spot_pct = float(quote.get("pct_chg", 0.0) or 0.0) if quote else 0.0
+    return build_recent_bars_fallback(code, spot_p, spot_o, spot_h, spot_l, spot_pct, days=60), True
+
+
+def _status_badge_html(status: str) -> str:
+    if status == "实时":
+        return '<span class="badge badge-live">🟢 实时行情</span>'
+    if status == "缓存":
+        return '<span class="badge badge-cache">🟡 本地缓存</span>'
+    return '<span class="badge badge-mock">🔵 模拟行情</span>'
+
+
+def _render_alert_cards(alerts: List[AlertEvent], max_items: int = 30) -> None:
+    if not alerts:
+        st.info("当前暂无触发记录。您可以点击「🔄 立即刷新」或在下方调整任意自选股的提醒价位以测试触发效果。")
         return
 
-    col_sel, col_chk = st.columns([3, 2])
-    selected_sym = col_sel.selectbox(
-        "选择查看标的",
-        options=available_codes,
-        format_func=lambda c: (
-            f"{c} {symbol_map[c]['name']}（{BOARD_NAME_CN[get_board_type(c, symbol_map[c]['is_st'])]}）"
-        ),
-    )
-    show_signals = col_chk.checkbox(
-        "同时标出 T 日收盘信号点（空心圆/菱形）",
-        value=True,
-        help="系统严格遵循 T 日收盘生成信号、T+1 日开盘价成交，同时显示可直观核验无未来函数。",
-    )
-
-    trades_df = result.trades_df()
-    signals_df = result.signals_df()
-    df_bars = result.prepared_data[selected_sym]
-
-    fig = build_stock_kline_figure(
-        symbol=selected_sym,
-        symbol_name=symbol_map[selected_sym]["name"],
-        df_bars=df_bars,
-        trades_df=trades_df,
-        signals_df=signals_df,
-        start_date=params["start_date"],
-        end_date=params["end_date"],
-        fast_window=params["fast_window"],
-        slow_window=params["slow_window"],
-        volume_window=params["volume_window"],
-        show_signals=show_signals,
-    )
-    st.plotly_chart(fig, width="stretch")
-
-    # 该标的交易小结
-    sym_trades = trades_df[trades_df["symbol"] == selected_sym] if not trades_df.empty else pd.DataFrame()
-    if sym_trades.empty:
-        st.info(f"标的 **{selected_sym} {symbol_map[selected_sym]['name']}** 在当前参数与回测区间内未触发实际成交。")
-    else:
-        sells = sym_trades[sym_trades["side"] == "SELL"]
-        sym_pnl = float(sells["realized_pnl"].sum()) if not sells.empty else 0.0
-        st.caption(
-            f"标的 {selected_sym} 共成交 {len(sym_trades)} 笔（买 {int((sym_trades['side'] == 'BUY').sum())} / "
-            f"卖 {len(sells)}），已实现累计盈亏：¥{sym_pnl:+,.2f}。"
-            f"（紫色 S 标记表示由风控止损或移动止盈触发的卖出）"
+    for ev in alerts[:max_items]:
+        is_buy = ev.signal_type == "BUY"
+        card_cls = "alert-card-buy" if is_buy else "alert-card-sell"
+        tag = "🔴 买入信号" if is_buy else "🟢 卖出/风控信号"
+        unread_tag = " 【未读】" if not ev.read else ""
+        st.markdown(
+            f"""
+            <div class="{card_cls}">
+                <strong>{tag}{unread_tag}</strong> &nbsp;
+                <code>{ev.code}</code> <strong>{ev.name}</strong> &nbsp;|&nbsp;
+                触发价 <strong>¥{ev.trigger_price:.2f}</strong>（{ev.pct_chg:+.2f}% · 量比 {ev.volume_ratio:.2f}）
+                <span style="float:right; color:#64748b; font-size:0.8rem;">{ev.triggered_at}</span><br/>
+                <span style="color:#334155;">触发条件：{ev.reason}</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
 
-def _render_tab_trades(result: BacktestResult, params: Dict[str, Any]) -> None:
-    trades_df = result.trades_df()
-    if trades_df.empty:
-        st.info("本次回测尚未产生任何成交记录，可尝试调短均线周期、关闭或调低成交量过滤倍数。")
-        return
+def _render_rule_editor(
+    selected_item: WatchlistItem,
+    current_quote: Optional[dict],
+    wl_store: WatchlistStore,
+) -> None:
+    """渲染单只自选股的买卖提醒规则配置面板并持久化至 storage/watchlist.json。"""
+    rules = selected_item.rules
+    cur_price = float(current_quote.get("price", 0.0) or 0.0) if current_quote else 0.0
+    st.markdown(
+        f"#### ⚙️ `{selected_item.code} {selected_item.name}` 买卖信号规则设置"
+        + (f"（当前价 ¥{cur_price:.2f}）" if cur_price > 0 else "")
+    )
 
-    col_f1, col_f2, col_f3, col_dl = st.columns([2.2, 1.5, 1.5, 1.4])
-    all_syms = sorted(trades_df["symbol"].unique().tolist())
-    filter_syms = col_f1.multiselect("按股票代码筛选", options=all_syms, default=all_syms)
-    filter_side = col_f2.selectbox("买卖方向", options=["全部", "买入 (BUY)", "卖出 (SELL)"])
-    filter_source = col_f3.selectbox("触发来源", options=["全部", "策略信号 (strategy)", "风控触发 (risk)"])
+    with st.form(f"rule_form_{selected_item.code}"):
+        enabled = st.toggle("启用该标的盘中监控提醒", value=rules.enabled)
 
-    filtered = trades_df[trades_df["symbol"].isin(filter_syms)].copy()
-    if filter_side == "买入 (BUY)":
-        filtered = filtered[filtered["side"] == "BUY"]
-    elif filter_side == "卖出 (SELL)":
-        filtered = filtered[filtered["side"] == "SELL"]
+        col_buy, col_sell = st.columns(2)
+        with col_buy:
+            st.markdown("**🔴 买入信号条件（填 0 表示不启用该项）**")
+            b_break = st.number_input(
+                "向上突破买入价（元）",
+                min_value=0.0,
+                value=float(rules.buy_breakout_price or 0.0),
+                step=0.1,
+                format="%.2f",
+            )
+            b_dip = st.number_input(
+                "向下跌破低吸价（元）",
+                min_value=0.0,
+                value=float(rules.buy_dip_price or 0.0),
+                step=0.1,
+                format="%.2f",
+            )
+            b_pct = st.number_input(
+                "日内涨幅 ≥ X%（%）",
+                min_value=0.0,
+                max_value=30.0,
+                value=float(rules.buy_min_pct_chg or 0.0),
+                step=0.5,
+                format="%.1f",
+            )
+            b_vr = st.number_input(
+                "实时量比 ≥ X",
+                min_value=0.0,
+                max_value=20.0,
+                value=float(rules.buy_min_volume_ratio or 0.0),
+                step=0.2,
+                format="%.2f",
+            )
+            b_surge = st.checkbox("启用「放量拉升」组合信号", value=rules.buy_surge_enabled)
+            sc1, sc2 = st.columns(2)
+            b_surge_pct = sc1.number_input(
+                "拉升涨幅 ≥ (%)", 0.5, 20.0, float(rules.buy_surge_pct), step=0.5, format="%.1f"
+            )
+            b_surge_vr = sc2.number_input(
+                "拉升量比 ≥", 1.0, 10.0, float(rules.buy_surge_vol_ratio), step=0.2, format="%.1f"
+            )
 
-    if filter_source == "策略信号 (strategy)":
-        filtered = filtered[filtered["source"] == "strategy"]
-    elif filter_source == "风控触发 (risk)":
-        filtered = filtered[filtered["source"] == "risk"]
+        with col_sell:
+            st.markdown("**🟢 卖出 / 风控信号条件（填 0 表示不启用该项）**")
+            s_tp = st.number_input(
+                "达到止盈目标价（元）",
+                min_value=0.0,
+                value=float(rules.sell_take_profit_price or 0.0),
+                step=0.1,
+                format="%.2f",
+            )
+            s_sl = st.number_input(
+                "跌破止损风控价（元）",
+                min_value=0.0,
+                value=float(rules.sell_stop_loss_price or 0.0),
+                step=0.1,
+                format="%.2f",
+            )
+            s_drop = st.number_input(
+                "日内跌幅 ≤ -X%（填正数，如 4.0）",
+                min_value=0.0,
+                max_value=30.0,
+                value=float(rules.sell_max_drop_pct or 0.0),
+                step=0.5,
+                format="%.1f",
+            )
+            note = st.text_input("监控备注（可选）", value=rules.note, placeholder="如：突破前高试仓 / 跌破20日线止损")
 
-    display_df = pd.DataFrame(
+        btn_c1, btn_c2 = st.columns([2, 1])
+        save_clicked = btn_c1.form_submit_button("💾 保存规则并立即扫描", type="primary", width="stretch")
+        del_clicked = btn_c2.form_submit_button("🗑️ 移除该自选股", width="stretch")
+
+    if save_clicked:
+        new_rule = SignalRule(
+            enabled=enabled,
+            buy_breakout_price=b_break if b_break > 0 else None,
+            buy_dip_price=b_dip if b_dip > 0 else None,
+            buy_min_pct_chg=b_pct if b_pct > 0 else None,
+            buy_min_volume_ratio=b_vr if b_vr > 0 else None,
+            buy_surge_enabled=b_surge,
+            buy_surge_pct=b_surge_pct,
+            buy_surge_vol_ratio=b_surge_vr,
+            sell_take_profit_price=s_tp if s_tp > 0 else None,
+            sell_stop_loss_price=s_sl if s_sl > 0 else None,
+            sell_max_drop_pct=s_drop if s_drop > 0 else None,
+            note=note.strip(),
+        )
+        wl_store.update_rules(selected_item.code, new_rule)
+        st.success(f"已保存 {selected_item.code} {selected_item.name} 的买卖提醒规则至本地 watchlist.json。")
+        st.rerun()
+
+    if del_clicked:
+        ok, msg = wl_store.remove_symbol(selected_item.code)
+        if ok:
+            st.warning(msg)
+            st.rerun()
+
+
+def _render_monitor_hub(
+    data_mode: str,
+    auto_refresh_enabled: bool,
+    refresh_seconds: int,
+    full_snapshot_df: pd.DataFrame,
+) -> None:
+    """盘中自选股盯盘与信号扫描中心（使用 st.fragment 支持局部定时自动刷新）。"""
+    snap_mgr, wl_store, engine = _get_managers()
+
+    run_every = refresh_seconds if auto_refresh_enabled else None
+
+    @st.fragment(run_every=run_every)
+    def _live_monitor_fragment() -> None:
+        st.session_state["monitor_tick"] = st.session_state.get("monitor_tick", 0) + 1
+        tick = st.session_state["monitor_tick"]
+
+        watchlist = wl_store.load_watchlist()
+        codes = [it.code for it in watchlist]
+
+        # 顶部控制条
+        ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2.4, 1.3, 1.4, 1.4])
+        refresh_label = (
+            f"⏱️ 自动刷新已开启（每 {refresh_seconds // 60} 分钟）"
+            if auto_refresh_enabled
+            else "⏸️ 自动刷新已暂停（手动模式）"
+        )
+        ctrl1.markdown(f"**{refresh_label}**")
+        manual_refresh = ctrl2.button("🔄 立即刷新", type="primary", width="stretch", key="frag_refresh_btn")
+        if manual_refresh:
+            st.session_state["monitor_tick"] = tick + 1
+            tick = st.session_state["monitor_tick"]
+
+        mark_read_btn = ctrl3.button("✅ 信号全部已读", width="stretch", key="frag_mark_read")
+        clear_alerts_btn = ctrl4.button("🗑️ 清空提醒记录", width="stretch", key="frag_clear_alerts")
+
+        if mark_read_btn:
+            wl_store.mark_all_read()
+        if clear_alerts_btn:
+            wl_store.clear_alerts()
+
+        if not watchlist:
+            st.warning("自选股列表为空，请在左侧栏或「自定义条件选股器」标签页中添加股票。")
+            return
+
+        # 快速拉取自选股实时报价（约 0.2s），超时自动回退本地缓存或模拟数据
+        quote_res = snap_mgr.fetch_watchlist_quotes_fast(
+            codes=codes,
+            mode=data_mode,
+            fallback_snapshot=full_snapshot_df,
+            tick_salt=tick if data_mode == "mock" else 0,
+        )
+        st.session_state["latest_monitor_status"] = quote_res.status
+        st.session_state["latest_monitor_time"] = quote_res.updated_at
+
+        existing_alerts = wl_store.load_alerts()
+        new_events, board_df = engine.scan_watchlist(
+            watchlist=watchlist,
+            snapshot_df=quote_res.df,
+            existing_alerts=existing_alerts,
+        )
+        all_alerts = wl_store.append_alerts(new_events) if new_events else existing_alerts
+
+        # 醒目展示当前盯盘数据状态与最新扫描时间
+        st.markdown(
+            f"{_status_badge_html(quote_res.status)} &nbsp; "
+            f"**最近扫描时间（北京时间）**：`{quote_res.updated_at}` &nbsp;|&nbsp; "
+            f"**数据源**：{quote_res.source_detail} &nbsp;|&nbsp; "
+            f"**自选数**：{len(watchlist)} 只 &nbsp;|&nbsp; "
+            f"**本次新触发信号**：{len(new_events)} 条",
+            unsafe_allow_html=True,
+        )
+        if quote_res.notice:
+            st.caption(f"ℹ️ {quote_res.notice}")
+
+        # 顶部醒目最新信号横幅 + Toast 弹窗
+        if new_events:
+            for ev in new_events[:3]:
+                icon = "🔴" if ev.signal_type == "BUY" else "🟢"
+                st.toast(f"{icon} {ev.code} {ev.name} ¥{ev.trigger_price:.2f}：{ev.reason}")
+            latest = new_events[0]
+            b_cls = "signal-banner-buy" if latest.signal_type == "BUY" else "signal-banner-sell"
+            b_tag = "🔴 最新买入信号" if latest.signal_type == "BUY" else "🟢 最新卖出/风控信号"
+            st.markdown(
+                f'<div class="{b_cls}"><strong>{b_tag}</strong>（{latest.triggered_at}）：'
+                f'<strong>{latest.code} {latest.name}</strong> 最新价 ¥{latest.trigger_price:.2f} — {latest.reason}</div>',
+                unsafe_allow_html=True,
+            )
+        elif all_alerts:
+            unread_list = [a for a in all_alerts if not a.read]
+            if unread_list:
+                top_u = unread_list[0]
+                b_cls = "signal-banner-buy" if top_u.signal_type == "BUY" else "signal-banner-sell"
+                b_tag = "🔴 未读买入提醒" if top_u.signal_type == "BUY" else "🟢 未读卖出/风控提醒"
+                st.markdown(
+                    f'<div class="{b_cls}"><strong>{b_tag}</strong>（共 {len(unread_list)} 条未读）：'
+                    f'<strong>{top_u.code} {top_u.name}</strong> ¥{top_u.trigger_price:.2f} — {top_u.reason}</div>',
+                    unsafe_allow_html=True,
+                )
+
+        # 盯盘汇总指标卡
+        m1, m2, m3, m4 = st.columns(4)
+        up_cnt = int((board_df["pct_chg"] > 0).sum()) if not board_df.empty else 0
+        dn_cnt = int((board_df["pct_chg"] < 0).sum()) if not board_df.empty else 0
+        unread_cnt = sum(1 for a in all_alerts if not a.read)
+        buy_sig_cnt = sum(1 for a in all_alerts if a.signal_type == "BUY")
+        sell_sig_cnt = sum(1 for a in all_alerts if a.signal_type == "SELL")
+        m1.metric("自选涨跌分布", f"{up_cnt} 涨 / {dn_cnt} 跌")
+        m2.metric("当前监控中标的", f"{sum(1 for w in watchlist if w.rules.enabled)} / {len(watchlist)} 只")
+        m3.metric("未读信号提醒", f"{unread_cnt} 条")
+        m4.metric("累计买/卖信号", f"{buy_sig_cnt} 买 / {sell_sig_cnt} 卖")
+
+        # 盯盘核心表格（支持点选行切换下方走势图）
+        st.markdown("#### 📋 自选股实时盯盘看板（点击表格行或下方下拉框可展开走势与规则）")
+        display_board = pd.DataFrame(
+            {
+                "代码": board_df["code"],
+                "名称": board_df["name"],
+                "监控状态": board_df["status"],
+                "最新价": board_df["price"],
+                "涨跌幅(%)": board_df["pct_chg"],
+                "今开": board_df["open"],
+                "最高": board_df["high"],
+                "最低": board_df["low"],
+                "成交额(亿)": board_df["amount"],
+                "换手率(%)": board_df["turnover_rate"],
+                "量比": board_df["volume_ratio"],
+                "动态PE": board_df["pe_ttm"],
+                "总市值(亿)": board_df["total_mv"],
+                "距触发价差距": board_df["distance"],
+            }
+        )
+
+        event_sel = st.dataframe(
+            display_board,
+            width="stretch",
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="monitor_board_table",
+            column_config={
+                "最新价": st.column_config.NumberColumn(format="¥%.2f"),
+                "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "今开": st.column_config.NumberColumn(format="%.2f"),
+                "最高": st.column_config.NumberColumn(format="%.2f"),
+                "最低": st.column_config.NumberColumn(format="%.2f"),
+                "成交额(亿)": st.column_config.NumberColumn(format="%.2f"),
+                "换手率(%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "量比": st.column_config.NumberColumn(format="%.2f"),
+                "动态PE": st.column_config.NumberColumn(format="%.1f"),
+                "总市值(亿)": st.column_config.NumberColumn(format="%.1f"),
+            },
+        )
+
+        selected_rows = []
+        try:
+            selected_rows = list(event_sel.selection.rows)
+        except Exception:
+            selected_rows = []
+
+        wl_map = {it.code: it for it in watchlist}
+        default_code = codes[selected_rows[0]] if selected_rows and selected_rows[0] < len(codes) else codes[0]
+        if st.session_state.get("selected_monitor_code") in wl_map and not selected_rows:
+            default_code = st.session_state["selected_monitor_code"]
+
+        sel_code = st.selectbox(
+            "选择查看走势预览图与编辑规则的自选股",
+            options=codes,
+            index=codes.index(default_code),
+            format_func=lambda c: f"{c} {wl_map[c].name}",
+            key="monitor_detail_select",
+        )
+        st.session_state["selected_monitor_code"] = sel_code
+        sel_item = wl_map[sel_code]
+
+        quote_rows = quote_res.df[quote_res.df["code"] == sel_code] if not quote_res.df.empty else pd.DataFrame()
+        cur_quote = quote_rows.iloc[0].to_dict() if not quote_rows.empty else None
+
+        # 左右分栏：左侧交互走势图（含目标价/止损价参考线），右侧信号提醒列表
+        col_chart, col_alerts = st.columns([1.45, 1.0])
+        with col_chart:
+            bars_df, is_sim_hist = _load_stock_history_for_chart(sel_code, cur_quote)
+            cur_p = float(cur_quote["price"]) if cur_quote else None
+            fig = build_watchlist_trend_figure(
+                code=sel_item.code,
+                name=cur_quote["name"] if cur_quote else sel_item.name,
+                bars_df=bars_df,
+                rules=sel_item.rules,
+                current_price=cur_p,
+                is_simulated_history=is_sim_hist,
+            )
+            st.plotly_chart(fig, width="stretch")
+
+        with col_alerts:
+            st.markdown("#### 🔔 实时买卖信号提醒列表")
+            flt = st.radio(
+                "筛选提醒",
+                options=["全部", "仅未读", "买入信号", "卖出/风控"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="frag_alert_filter",
+            )
+            shown_alerts = all_alerts
+            if flt == "仅未读":
+                shown_alerts = [a for a in shown_alerts if not a.read]
+            elif flt == "买入信号":
+                shown_alerts = [a for a in shown_alerts if a.signal_type == "BUY"]
+            elif flt == "卖出/风控":
+                shown_alerts = [a for a in shown_alerts if a.signal_type == "SELL"]
+            _render_alert_cards(shown_alerts, max_items=15)
+
+        # 折叠式个股规则编辑器
+        with st.expander(f"⚙️ 配置 `{sel_item.code} {sel_item.name}` 的买卖信号提醒规则", expanded=False):
+            _render_rule_editor(sel_item, cur_quote, wl_store)
+
+    _live_monitor_fragment()
+
+
+def _render_screener_tab(snapshot: SnapshotResult, wl_store: WatchlistStore) -> None:
+    """渲染【自定义条件选股器】完整交互面板。"""
+    st.markdown(
+        f"{_status_badge_html(snapshot.status)} &nbsp; "
+        f"**全市场股票数**：`{len(snapshot.df)}` 只 &nbsp;|&nbsp; "
+        f"**快照更新时间（北京时间）**：`{snapshot.updated_at}` &nbsp;|&nbsp; "
+        f"**来源**：{snapshot.source_detail}",
+        unsafe_allow_html=True,
+    )
+    if snapshot.notice:
+        st.caption(f"ℹ️ {snapshot.notice}")
+
+    df_all = snapshot.df
+    all_industries = sorted(df_all["industry"].dropna().unique().tolist()) if not df_all.empty else []
+
+    with st.container(border=True):
+        st.markdown("#### 🎯 选股筛选条件")
+        r1c1, r1c2, r1c3, r1c4 = st.columns([2.0, 1.0, 1.8, 1.6])
+        boards = r1c1.multiselect("所属板块", options=list(ALL_BOARDS), default=list(ALL_BOARDS), key="scr_boards")
+        exclude_st = r1c2.toggle("剔除 ST 股", value=True, key="scr_no_st")
+        industries = r1c3.multiselect("行业板块（留空表示全部）", options=all_industries, default=[], key="scr_ind")
+        keyword = r1c4.text_input("代码 / 名称 / 行业搜索", value="", placeholder="如 300750 / 茅台 / 半导体", key="scr_kw")
+
+        r2c1, r2c2, r2c3, r2c4 = st.columns([1.6, 1.2, 1.2, 1.4])
+        pct_range = r2c1.slider("涨跌幅区间 (%)", -20.0, 20.0, (-10.0, 20.0), step=0.5, key="scr_pct")
+        min_amount = r2c2.number_input("成交额下限 (亿元)", 0.0, 500.0, 0.0, step=1.0, format="%.1f", key="scr_amt")
+        min_vol_wan = r2c3.number_input("成交量下限 (万手)", 0.0, 1000.0, 0.0, step=5.0, format="%.1f", key="scr_vol")
+        min_vol_ratio = r2c4.number_input("量比下限", 0.0, 10.0, 0.0, step=0.2, format="%.2f", key="scr_vr")
+
+        r3c1, r3c2, r3c3 = st.columns(3)
+        turnover_range = r3c1.slider("换手率区间 (%)", 0.0, 60.0, (0.0, 60.0), step=0.5, key="scr_to")
+        total_mv_range = r3c2.slider("总市值区间 (亿元)", 0.0, 25000.0, (0.0, 25000.0), step=50.0, key="scr_tmv")
+        circ_mv_range = r3c3.slider("流通市值区间 (亿元)", 0.0, 25000.0, (0.0, 25000.0), step=50.0, key="scr_cmv")
+
+        r4c1, r4c2, r4c3, r4c4, r4c5 = st.columns([1.6, 1.0, 1.4, 1.3, 0.9])
+        pe_range = r4c1.slider("动态市盈率 PE 区间", -200.0, 300.0, (-200.0, 300.0), step=5.0, key="scr_pe")
+        exclude_loss = r4c2.toggle("剔除亏损股 (PE≤0)", value=False, key="scr_no_loss")
+        pb_range = r4c3.slider("市净率 PB 区间", 0.0, 50.0, (0.0, 50.0), step=0.5, key="scr_pb")
+        sort_by = r4c4.selectbox(
+            "排序字段",
+            options=list(SORT_FIELD_LABELS.keys()),
+            index=0,
+            format_func=lambda k: SORT_FIELD_LABELS[k],
+            key="scr_sort_by",
+        )
+        sort_dir = r4c5.selectbox("顺序", options=["降序", "升序"], index=0, key="scr_sort_dir")
+
+    criteria = ScreenerCriteria(
+        boards=boards,
+        exclude_st=exclude_st,
+        pct_chg_range=pct_range,
+        min_amount_yi=float(min_amount),
+        min_volume_wan_lots=float(min_vol_wan),
+        turnover_range=(turnover_range[0], 100.0 if turnover_range[1] >= 60.0 else turnover_range[1]),
+        min_volume_ratio=float(min_vol_ratio),
+        total_mv_range=(total_mv_range[0], 30000.0 if total_mv_range[1] >= 25000.0 else total_mv_range[1]),
+        circ_mv_range=(circ_mv_range[0], 30000.0 if circ_mv_range[1] >= 25000.0 else circ_mv_range[1]),
+        pe_range=(pe_range[0], 500.0 if pe_range[1] >= 300.0 else pe_range[1]),
+        exclude_loss_pe=exclude_loss,
+        pb_range=(pb_range[0], 100.0 if pb_range[1] >= 50.0 else pb_range[1]),
+        industries=industries,
+        keyword=keyword,
+        sort_by=sort_by,
+        ascending=(sort_dir == "升序"),
+    )
+
+    filtered = apply_screener_filters(df_all, criteria)
+    existing_wl_codes = {w.code for w in wl_store.load_watchlist()}
+
+    top_bar1, top_bar2, top_bar3 = st.columns([2.6, 1.4, 1.2])
+    top_bar1.markdown(f"#### 筛选结果：共匹配 **{len(filtered)}** 只标的（展示前 200 条）")
+
+    show_df = filtered.head(200).copy()
+    display_scr = pd.DataFrame(
         {
-            "成交日期": filtered["trade_date"],
-            "信号日期": filtered["signal_date"],
-            "股票代码": filtered["symbol"],
-            "股票名称": filtered["name"],
-            "方向": filtered["side"].map({"BUY": "买入", "SELL": "卖出"}),
-            "成交股数": filtered["shares"],
-            "开盘原价": filtered["raw_price"],
-            "成交价(含滑点)": filtered["exec_price"],
-            "成交金额(元)": filtered["gross_amount"],
-            "佣金(元)": filtered["commission"],
-            "印花税(元)": filtered["stamp_duty"],
-            "过户费(元)": filtered["transfer_fee"],
-            "手续费合计(元)": filtered["total_fee"],
-            "平仓盈亏(元)": filtered["realized_pnl"],
-            "单笔收益率(%)": filtered["realized_return_pct"],
-            "来源": filtered["source"].map({"strategy": "策略信号", "risk": "风控触发"}),
-            "触发原因": filtered["reason"],
+            "自选状态": show_df["code"].map(lambda c: "⭐ 已在自选" if c in existing_wl_codes else "未加入"),
+            "代码": show_df["code"],
+            "名称": show_df["name"],
+            "板块": show_df["board"],
+            "行业": show_df["industry"],
+            "最新价": show_df["price"],
+            "涨跌幅(%)": show_df["pct_chg"],
+            "成交额(亿)": show_df["amount"],
+            "成交量(万手)": (show_df["volume"] / 10000.0).round(2),
+            "换手率(%)": show_df["turnover_rate"],
+            "量比": show_df["volume_ratio"],
+            "动态PE": show_df["pe_ttm"],
+            "PB": show_df["pb"],
+            "总市值(亿)": show_df["total_mv"],
+            "流通市值(亿)": show_df["circ_mv"],
         }
     )
 
-    csv_bytes = display_df.to_csv(index=False).encode("utf-8-sig")
-    col_dl.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
-    col_dl.download_button(
-        label="📥 导出 CSV",
+    csv_bytes = display_scr.to_csv(index=False).encode("utf-8-sig")
+    top_bar3.download_button(
+        "📥 导出筛选 CSV",
         data=csv_bytes,
-        file_name=f"trades_{params['start_date']}_{params['end_date']}.csv",
+        file_name=f"a_share_screener_{snapshot.updated_at[:10]}.csv",
         mime="text/csv",
         width="stretch",
     )
 
-    st.dataframe(
-        display_df,
+    if show_df.empty:
+        st.info("没有符合当前筛选条件的标的，请适当放宽筛选区间。")
+        return
+
+    scr_sel = st.dataframe(
+        display_scr,
         width="stretch",
         hide_index=True,
-        height=440,
+        height=430,
+        on_select="rerun",
+        selection_mode="multi-row",
+        key="screener_result_table",
         column_config={
-            "成交股数": st.column_config.NumberColumn(format="%d"),
-            "开盘原价": st.column_config.NumberColumn(format="%.2f"),
-            "成交价(含滑点)": st.column_config.NumberColumn(format="%.4f"),
-            "成交金额(元)": st.column_config.NumberColumn(format="¥%,.2f"),
-            "佣金(元)": st.column_config.NumberColumn(format="¥%,.2f"),
-            "印花税(元)": st.column_config.NumberColumn(format="¥%,.2f"),
-            "过户费(元)": st.column_config.NumberColumn(format="¥%,.2f"),
-            "手续费合计(元)": st.column_config.NumberColumn(format="¥%,.2f"),
-            "平仓盈亏(元)": st.column_config.NumberColumn(format="¥%+,.2f"),
-            "单笔收益率(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "最新价": st.column_config.NumberColumn(format="¥%.2f"),
+            "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            "成交额(亿)": st.column_config.NumberColumn(format="%.2f"),
+            "成交量(万手)": st.column_config.NumberColumn(format="%.2f"),
+            "换手率(%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "量比": st.column_config.NumberColumn(format="%.2f"),
+            "动态PE": st.column_config.NumberColumn(format="%.1f"),
+            "PB": st.column_config.NumberColumn(format="%.2f"),
+            "总市值(亿)": st.column_config.NumberColumn(format="%.1f"),
+            "流通市值(亿)": st.column_config.NumberColumn(format="%.1f"),
         },
     )
-    st.caption(f"当前筛选共显示 {len(display_df)} 条记录（总计 {len(trades_df)} 条）。")
 
+    # 支持表格勾选一键加入自选股，也提供快速多选下拉加入
+    picked_indices = []
+    try:
+        picked_indices = list(scr_sel.selection.rows)
+    except Exception:
+        picked_indices = []
 
-def _render_tab_risk(result: BacktestResult) -> None:
-    alerts_df = result.risk_alerts_df()
-    rejected_df = result.rejected_orders_df()
-
-    # 分类汇总统计
-    stop_loss_cnt = int((alerts_df["rule"] == "FIXED_STOP_LOSS").sum()) if not alerts_df.empty else 0
-    trailing_cnt = int((alerts_df["rule"] == "TRAILING_TAKE_PROFIT").sum()) if not alerts_df.empty else 0
-    cb_cnt = int((alerts_df["rule"] == "MAX_DRAWDOWN_CIRCUIT_BREAKER").sum()) if not alerts_df.empty else 0
-
-    limit_cnt = (
-        int(rejected_df["reason"].isin(["LIMIT_UP_OPEN", "LIMIT_UP_CLOSE", "LIMIT_DOWN_OPEN", "LIMIT_DOWN_CLOSE"]).sum())
-        if not rejected_df.empty
-        else 0
+    add_c1, add_c2 = st.columns([2.5, 1.5])
+    quick_options = show_df["code"].tolist()
+    code_to_row = {r["code"]: r for r in show_df.to_dict("records")}
+    default_picks = [show_df.iloc[idx]["code"] for idx in picked_indices if idx < len(show_df)]
+    picked_codes = add_c1.multiselect(
+        "快捷加入自选股（可直接勾选上方表格行，或在此选择）",
+        options=quick_options,
+        default=default_picks,
+        format_func=lambda c: f"{c} {code_to_row[c]['name']}（¥{code_to_row[c]['price']:.2f}）",
+        key="scr_add_wl_pick",
     )
-    t1_cnt = int((rejected_df["reason"] == "T_PLUS_1_LOCKED").sum()) if not rejected_df.empty else 0
-    susp_cnt = int((rejected_df["reason"] == "SUSPENDED").sum()) if not rejected_df.empty else 0
-
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("固定止损触发", f"{stop_loss_cnt} 次")
-    c2.metric("移动止盈触发", f"{trailing_cnt} 次")
-    c3.metric("回撤熔断告警", f"{cb_cnt} 次")
-    c4.metric("涨跌停无法成交", f"{limit_cnt} 次")
-    c5.metric("T+1 交收拦截", f"{t1_cnt} 次")
-    c6.metric("停牌日跳过", f"{susp_cnt} 次")
-
-    summary_fig = build_risk_summary_figure(alerts_df, rejected_df)
-    if summary_fig is not None:
-        st.plotly_chart(summary_fig, width="stretch")
-    else:
-        st.success("本次回测运行平稳，未发生风控告警或交易规则拦截事件。")
-
-    col_left, col_right = st.columns(2)
-
-    with col_left:
-        st.markdown("#### 🚨 风控告警日志")
-        if alerts_df.empty:
-            st.info("本次回测未触发止损、移动止盈或回撤熔断告警。")
+    add_c2.markdown("<div style='height:1.7rem;'></div>", unsafe_allow_html=True)
+    if add_c2.button("⭐ 一键加入自选股", type="primary", width="stretch", key="scr_add_wl_btn"):
+        if not picked_codes:
+            st.warning("请先在表格中勾选或选择至少 1 只股票。")
         else:
-            show_alerts = pd.DataFrame(
-                {
-                    "触发日期": alerts_df["date"],
-                    "级别": alerts_df["level"],
-                    "风控规则": alerts_df["rule"].map(lambda r: ALERT_RULE_CN.get(str(r), str(r))),
-                    "标的": alerts_df["symbol"],
-                    "详细说明": alerts_df["message"],
-                }
-            )
-            st.dataframe(show_alerts, width="stretch", hide_index=True, height=340)
+            added, skipped = [], []
+            for code in picked_codes:
+                row = code_to_row[code]
+                ok, _ = wl_store.add_symbol(code=code, name=str(row["name"]), ref_price=float(row["price"]))
+                (added if ok else skipped).append(f"{code} {row['name']}")
+            if added:
+                st.success(f"已成功加入自选股：{', '.join(added)}")
+            if skipped:
+                st.info(f"以下标的已在自选股中：{', '.join(skipped)}")
+            st.rerun()
 
-    with col_right:
-        st.markdown("#### ⛔ 交易规则与风控拦截记录")
-        if rejected_df.empty:
-            st.info("本次回测没有因涨跌停、停牌、T+1 或仓位上限被拦截的委托。")
-        else:
-            show_rej = pd.DataFrame(
-                {
-                    "撮合日期": rejected_df["attempt_date"],
-                    "信号日期": rejected_df["signal_date"],
-                    "标的": rejected_df["symbol"],
-                    "方向": rejected_df["side"].map({"BUY": "买入", "SELL": "卖出"}),
-                    "拦截类型": rejected_df["reason"].map(lambda r: REJECT_REASON_CN.get(str(r), str(r))),
-                    "详情": rejected_df["detail"],
-                }
-            )
-            st.dataframe(show_rej, width="stretch", hide_index=True, height=340)
+
+def _render_alert_center_tab(wl_store: WatchlistStore) -> None:
+    """渲染【信号提醒中心与规则总览】独立全量面板。"""
+    alerts = wl_store.load_alerts()
+    watchlist = wl_store.load_watchlist()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("历史提醒总数", f"{len(alerts)} 条")
+    c2.metric("未读提醒", f"{sum(1 for a in alerts if not a.read)} 条")
+    c3.metric("买入信号", f"{sum(1 for a in alerts if a.signal_type == 'BUY')} 条")
+    c4.metric("卖出/风控信号", f"{sum(1 for a in alerts if a.signal_type == 'SELL')} 条")
+
+    f1, f2, f3, f4 = st.columns([1.4, 1.4, 1.2, 1.2])
+    sig_flt = f1.selectbox("信号类型", ["全部", "仅买入信号", "仅卖出/风控信号"], key="ac_sig_flt")
+    read_flt = f2.selectbox("阅读状态", ["全部", "仅未读", "仅已读"], key="ac_read_flt")
+    if f3.button("✅ 全部标记已读", width="stretch", key="ac_mark_read"):
+        wl_store.mark_all_read()
+        st.rerun()
+    if f4.button("🗑️ 清空全部提醒", width="stretch", key="ac_clear_all"):
+        wl_store.clear_alerts()
+        st.rerun()
+
+    filtered = alerts
+    if sig_flt == "仅买入信号":
+        filtered = [a for a in filtered if a.signal_type == "BUY"]
+    elif sig_flt == "仅卖出/风控信号":
+        filtered = [a for a in filtered if a.signal_type == "SELL"]
+    if read_flt == "仅未读":
+        filtered = [a for a in filtered if not a.read]
+    elif read_flt == "仅已读":
+        filtered = [a for a in filtered if a.read]
+
+    if filtered:
+        export_df = pd.DataFrame([a.to_dict() for a in filtered])
+        st.download_button(
+            "📥 导出提醒记录 CSV",
+            data=export_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="signal_alerts_history.csv",
+            mime="text/csv",
+        )
+    _render_alert_cards(filtered, max_items=60)
+
+    st.markdown("---")
+    st.markdown("#### 📑 全部自选股监控规则一览")
+    if watchlist:
+        rule_rows = [
+            {
+                "代码": it.code,
+                "名称": it.name,
+                "监控开关": "启用" if it.rules.enabled else "暂停",
+                "突破买价": it.rules.buy_breakout_price,
+                "低吸买价": it.rules.buy_dip_price,
+                "涨幅提醒(%)": it.rules.buy_min_pct_chg,
+                "量比提醒": it.rules.buy_min_volume_ratio,
+                "放量拉升": f"≥{it.rules.buy_surge_pct}% & 量比≥{it.rules.buy_surge_vol_ratio}"
+                if it.rules.buy_surge_enabled
+                else "关闭",
+                "止盈价": it.rules.sell_take_profit_price,
+                "止损价": it.rules.sell_stop_loss_price,
+                "跌幅止损(%)": f"-{it.rules.sell_max_drop_pct}%" if it.rules.sell_max_drop_pct else None,
+                "备注": it.rules.note,
+            }
+            for it in watchlist
+        ]
+        st.dataframe(pd.DataFrame(rule_rows), width="stretch", hide_index=True)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="A股量化研究与回测平台",
-        page_icon="📈",
+        page_title="A股选股、盘中盯盘与买卖信号提醒系统",
+        page_icon="📡",
         layout="wide",
         initial_sidebar_state="expanded",
     )
@@ -908,20 +822,79 @@ def main() -> None:
 
     password_enabled = _require_optional_password()
 
-    if "cache_version" not in st.session_state:
-        st.session_state["cache_version"] = 0
-    if "active_params" not in st.session_state:
-        st.session_state["active_params"] = None
-    if "update_feedback" not in st.session_state:
-        st.session_state["update_feedback"] = None
+    if "snapshot_refresh_nonce" not in st.session_state:
+        st.session_state["snapshot_refresh_nonce"] = 0
+    if "force_live_snapshot" not in st.session_state:
+        st.session_state["force_live_snapshot"] = False
 
-    try:
-        default_cfg = _load_default_config()
-    except Exception as exc:
-        st.error(f"加载默认配置文件 `config/settings.yaml` 失败：{exc}")
-        st.stop()
+    snap_mgr, wl_store, _ = _get_managers()
 
-    params, btn_update, btn_run, force_refresh = _render_sidebar(default_cfg)
+    # --- 左侧全局控制栏 ---
+    st.sidebar.markdown("## 📡 盯盘与行情控制")
+    data_mode = st.sidebar.selectbox(
+        "行情数据源模式",
+        options=["auto", "mock"],
+        index=0,
+        format_func=lambda k: (
+            "自动（实时/本地缓存，限流自动降级）" if k == "auto" else "内置模拟行情（离线演示盘中波动）"
+        ),
+    )
+
+    auto_refresh = st.sidebar.toggle("开启盘中定时自动刷新", value=True, help="仅局部定时刷新盯盘看板，不卡死选股页面。")
+    interval_label = st.sidebar.selectbox(
+        "自动刷新频率",
+        options=list(REFRESH_INTERVAL_OPTIONS.keys()),
+        index=1,  # 默认 2 分钟
+        disabled=not auto_refresh,
+    )
+    refresh_seconds = REFRESH_INTERVAL_OPTIONS[interval_label]
+
+    if st.sidebar.button("🌐 刷新全市场行情快照", width="stretch"):
+        st.session_state["snapshot_refresh_nonce"] += 1
+        st.session_state["force_live_snapshot"] = (data_mode != "mock")
+        _load_full_market_snapshot.clear()
+        st.rerun()
+
+    # 加载全市场快照（首次优先读取本地缓存实现秒开）
+    with st.spinner("正在加载 A股全市场行情快照..."):
+        snapshot = _load_full_market_snapshot(
+            mode=data_mode,
+            refresh_nonce=st.session_state["snapshot_refresh_nonce"],
+            force_live=st.session_state["force_live_snapshot"],
+        )
+    st.session_state["force_live_snapshot"] = False
+
+    # 左侧快捷添加 / 移除自选股
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### ⭐ 快速管理自选股")
+    with st.sidebar.form("sidebar_add_wl", clear_on_submit=True):
+        new_code = st.text_input("输入 6 位 A股代码", placeholder="如 600036 / 300059")
+        add_submit = st.form_submit_button("➕ 加入自选股", width="stretch")
+    if add_submit and new_code.strip():
+        clean = new_code.strip().zfill(6)
+        match = snapshot.df[snapshot.df["code"] == clean] if not snapshot.df.empty else pd.DataFrame()
+        name = str(match.iloc[0]["name"]) if not match.empty else clean
+        ref_p = float(match.iloc[0]["price"]) if not match.empty else None
+        ok, msg = wl_store.add_symbol(clean, name=name, ref_price=ref_p)
+        if ok:
+            st.sidebar.success(msg)
+            st.rerun()
+        else:
+            st.sidebar.warning(msg)
+
+    current_wl = wl_store.load_watchlist()
+    if current_wl:
+        rm_code = st.sidebar.selectbox(
+            "选择要移除的自选股",
+            options=[w.code for w in current_wl],
+            format_func=lambda c: f"{c} {next((w.name for w in current_wl if w.code == c), '')}",
+            key="sidebar_rm_select",
+        )
+        if st.sidebar.button("➖ 移除所选自选股", width="stretch"):
+            ok, msg = wl_store.remove_symbol(rm_code)
+            if ok:
+                st.sidebar.info(msg)
+                st.rerun()
 
     if password_enabled:
         st.sidebar.markdown("---")
@@ -929,144 +902,54 @@ def main() -> None:
             st.session_state["authenticated"] = False
             st.rerun()
 
-    # 首次进入页面时默认使用初始配置自动展示一次回测结果
-    if st.session_state["active_params"] is None:
-        st.session_state["active_params"] = params
+    # --- 顶部全局英雄横幅与数据状态 ---
+    unread_total = sum(1 for a in wl_store.load_alerts() if not a.read)
+    disp_status = st.session_state.get("latest_monitor_status", snapshot.status)
+    disp_time = st.session_state.get("latest_monitor_time", snapshot.updated_at)
 
-    # 响应「更新本地数据」按钮
-    if btn_update:
-        err = _validate_params(params)
-        if err:
-            st.sidebar.error(err)
-        else:
-            runtime_cfg = _build_runtime_config(default_cfg, params)
-            with st.status("正在更新本地 SQLite A股前复权行情缓存...", expanded=True) as status:
-                try:
-                    st.write(f"目标数据源模式：**{SOURCE_LABELS[params['data_source']]}**")
-                    st.write(f"更新标的数：{len(runtime_cfg.symbols)} 只个股 + 1 个基准指数（{runtime_cfg.benchmark.code}）")
-                    source_used, stats_list, update_notice = _execute_data_update(
-                        runtime_cfg, force_refresh=force_refresh
-                    )
-                    lines = []
-                    if update_notice:
-                        lines.append(f"> ⚠️ {update_notice}")
-                    for st_item in stats_list:
-                        rng = (
-                            ", ".join(f"{a}~{b}" for a, b in st_item.fetched_ranges)
-                            if st_item.fetched_ranges
-                            else "命中本地缓存"
-                        )
-                        lines.append(
-                            f"- `{st_item.symbol}` ({st_item.asset_type})：区间 [{rng}]，本次写入 **{st_item.rows_written}** 行，累计 **{st_item.total_cached_rows}** 行"
-                        )
-                    st.session_state["cache_version"] += 1
-                    st.session_state["update_feedback"] = (source_used, lines)
-                    _run_cached_backtest.clear()
-                    status.update(
-                        label=f"本地数据更新完成（实际数据源：{source_used}）",
-                        state="complete",
-                        expanded=False,
-                    )
-                except Exception as exc:
-                    status.update(label="数据更新失败（已保留现有缓存）", state="error", expanded=True)
-                    st.warning(
-                        f"云端实时拉取行情超时或受限：{exc}\n\n"
-                        "提示：系统已保留仓库内置的本地 SQLite 缓存数据，可直接继续回测；"
-                        "也可切换左侧数据源为「内置模拟 A股数据」，或通过 GitHub Actions 定时更新数据。"
-                    )
-
-    if btn_run:
-        err = _validate_params(params)
-        if err:
-            st.error(err)
-        else:
-            st.session_state["active_params"] = params
-
-    active_params = st.session_state["active_params"]
-    validation_err = _validate_params(active_params)
-    if validation_err:
-        st.warning(validation_err)
-        st.stop()
-
-    # 顶部品牌横幅
-    sym_tags = " / ".join(f"{s['code']} {s['name']}" for s in active_params["symbols"])
-    vol_desc = (
-        f"放量≥{active_params['volume_ratio']:.2f}×VOL_MA{active_params['volume_window']}"
-        if active_params["enable_volume_filter"]
-        else "未开启量能过滤"
-    )
     st.markdown(
         f"""
         <div class="hero-header">
-            <div class="hero-title">📈 A股量化研究与回测平台</div>
-            <p class="hero-subtitle">
-                标的池：{sym_tags} &nbsp;|&nbsp; 策略：MA{active_params['fast_window']}/MA{active_params['slow_window']} 双均线交叉（{vol_desc}）
-            </p>
-            <div class="pill-row">
-                <span class="pill">T+1 交收限制</span>
-                <span class="pill">分板块涨跌停 5%/10%/20%</span>
-                <span class="pill">前复权 qfq · 停牌过滤</span>
-                <span class="pill">T日收盘信号 → T+1开盘成交</span>
-                <span class="pill">100股整手 · 含佣金/印花税/过户费/滑点</span>
+            <div class="hero-title">📡 A股选股、盘中盯盘与买卖信号提醒系统</div>
+            <p class="hero-sub">全市场多因子条件选股 · 自选股盘中定时自动扫描 · 灵活突破/低吸/止盈止损信号实时提醒</p>
+            <div class="status-row">
+                {_status_badge_html(disp_status)}
+                <span class="badge badge-meta">更新时间：{disp_time}</span>
+                <span class="badge badge-meta">全市场标的：{len(snapshot.df)} 只</span>
+                <span class="badge badge-meta">自选监控：{len(current_wl)} 只</span>
+                <span class="badge badge-meta">未读提醒：{unread_total} 条</span>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # 若刚刚点击过「更新本地数据」，在顶部折叠展示更新明细
-    if st.session_state.get("update_feedback"):
-        src_used, detail_lines = st.session_state["update_feedback"]
-        with st.expander(f"✅ 最近一次数据更新详情（实际数据源：{src_used}）", expanded=False):
-            st.markdown("\n".join(detail_lines))
-
-    # 若用户修改了左侧参数但尚未点击「开始回测」，给出轻提示
-    if params != active_params and not btn_run:
-        st.info("检测到左侧参数已调整，请点击侧边栏「🚀 开始回测」按钮以应用新参数。")
-
-    # 执行回测（带缓存与异常保护）
-    with st.spinner("正在加载前复权行情并运行 A股事件驱动回测..."):
-        try:
-            result, metrics, data_notice = _run_cached_backtest(
-                active_params,
-                st.session_state["cache_version"],
-            )
-        except Exception as exc:
-            st.error(
-                f"回测运行失败：{exc}\n\n"
-                "常见排查建议：\n"
-                "1. Streamlit Cloud 位于海外机房，实时拉取新标的可能偶发限流，请优先使用仓库预置标的（000001 / 600519 / 300750）或切换为「内置模拟 A股数据」；\n"
-                "2. 请检查股票代码是否为有效 6 位 A股代码且在所选区间内有上市交易记录；\n"
-                "3. 可先点击「🔄 更新本地数据」确认数据已写入本地 SQLite 缓存。"
-            )
-            st.stop()
-
-    if data_notice:
-        st.warning(data_notice)
-    elif active_params["data_source"] == "auto" and result.data_source_used == "mock":
-        st.warning("AkShare 当前不可用或触发限流，已自动降级使用「内置模拟 A股数据」完成本次回测。")
-
-    # 顶部 9 项 KPI 指标卡片
-    _render_kpi_cards(metrics, active_params["benchmark_name"])
-
-    st.markdown("<div style='height: 0.6rem;'></div>", unsafe_allow_html=True)
-
-    # 主区域四大交互式标签页
-    tab_equity, tab_kline, tab_trades, tab_risk = st.tabs(
-        ["📈 资金曲线", "🕯️ 个股买卖点", "📋 成交明细", "🛡️ 风控与日志"]
+    # --- 主界面标签页：首屏聚焦三大核心功能，历史回测降级至第 4 个辅助标签页 ---
+    tab_monitor, tab_screener, tab_alerts, tab_backtest = st.tabs(
+        [
+            "📡 自选盯盘与信号提醒",
+            "🔎 自定义条件选股器",
+            f"🔔 信号提醒中心（{unread_total} 未读）" if unread_total > 0 else "🔔 信号提醒中心",
+            "📊 历史回测（辅助）",
+        ]
     )
 
-    with tab_equity:
-        _render_tab_equity(result, metrics, active_params)
+    with tab_monitor:
+        _render_monitor_hub(
+            data_mode=data_mode,
+            auto_refresh_enabled=auto_refresh,
+            refresh_seconds=refresh_seconds,
+            full_snapshot_df=snapshot.df,
+        )
 
-    with tab_kline:
-        _render_tab_kline(result, active_params)
+    with tab_screener:
+        _render_screener_tab(snapshot, wl_store)
 
-    with tab_trades:
-        _render_tab_trades(result, active_params)
+    with tab_alerts:
+        _render_alert_center_tab(wl_store)
 
-    with tab_risk:
-        _render_tab_risk(result)
+    with tab_backtest:
+        render_auxiliary_backtest_tab(PROJECT_ROOT)
 
 
 if __name__ == "__main__":
