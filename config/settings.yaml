@@ -1,0 +1,98 @@
+# A股量化研究与回测系统配置文件
+
+universe:
+  # 标的池：支持主板(10%)、创业板/科创板(20%)、ST(5%)
+  # 可按需增减股票代码（6位数字）
+  symbols:
+    - code: "000001"
+      name: "平安银行"
+      is_st: false
+    - code: "600519"
+      name: "贵州茅台"
+      is_st: false
+    - code: "300750"
+      name: "宁德时代"
+      is_st: false
+
+benchmark:
+  code: "000300"
+  name: "沪深300"
+
+data:
+  # 数据源模式：
+  # - auto: 优先使用 akshare，若网络异常或拉取失败则自动降级为内置模拟数据
+  # - akshare: 强制使用 akshare
+  # - mock: 强制使用内置模拟 A股日线数据（离线/CI 自测推荐）
+  source: "auto"
+  # 复权方式：回测信号与收益统一采用前复权 (qfq)
+  adjust: "qfq"
+  # SQLite 本地缓存数据库路径（相对项目根目录）
+  db_path: "storage/market_data.db"
+  # 数据拉取与回测起止日期（含预热期，建议拉取区间早于回测起始日或自动留出均线预热）
+  start_date: "2022-01-01"
+  end_date: "2024-12-31"
+  # 模拟数据随机种子（保证离线测试结果可复现）
+  mock_seed: 42
+
+backtest:
+  start_date: "2022-01-01"
+  end_date: "2024-12-31"
+  initial_cash: 1000000.0
+  # 成交价格假设：默认 "open"（T日收盘生成信号，T+1日开盘价撮合，严格避免未来函数）
+  execution_price: "open"
+  # 涨跌停判定模式：
+  # - "open": 仅按成交日开盘价是否触及涨跌停判定（适配 T+1 开盘撮合假设）
+  # - "open_or_close": 开盘价或收盘价任一触及涨跌停即限制买入/卖出（更保守）
+  limit_check_mode: "open"
+  # 是否允许在收盘价跌破止损/触发移动止盈时于次日开盘执行（避免盘中未来函数）
+  risk_exit_next_open: true
+
+costs:
+  # 买入佣金费率（默认万分之2.5）
+  buy_commission_rate: 0.00025
+  # 卖出佣金费率（默认万分之2.5）
+  sell_commission_rate: 0.00025
+  # 单笔交易最低佣金（人民币元）
+  min_commission: 5.0
+  # 卖出印花税（2023年8月28日起 A股减半征收为 0.05%，仅卖出收取）
+  stamp_duty_rate: 0.0005
+  # 过户费（双向收取，默认 0.001%）
+  transfer_fee_rate: 0.00001
+  # 单边滑点（基点 bps，5 bps = 0.05%；买入价上浮、卖出价下调）
+  slippage_bps: 5.0
+
+strategy:
+  name: "ma_volume"
+  params:
+    fast_window: 10
+    slow_window: 30
+    enable_volume_filter: true
+    volume_window: 20
+    # 买入时要求当日成交量 >= 过去 volume_window 日均量的倍数
+    volume_ratio: 1.1
+
+risk:
+  # 单票最大目标仓位占总资产比例
+  max_single_position_pct: 0.35
+  # 组合总股票仓位上限占总资产比例
+  max_total_position_pct: 0.90
+  # 单票固定比例止损（相对持仓平均成本下跌达到 8% 时触发止损）
+  stop_loss_pct: 0.08
+  # 单票移动止盈（持仓曾盈利后，自持仓期最高收盘价回撤达到 10% 时触发止盈）
+  trailing_stop_pct: 0.10
+  # 移动止盈启动门槛（至少盈利达到 5% 才启用移动止盈，避免刚买入即被震出）
+  trailing_stop_activation_pct: 0.05
+  # 组合最大回撤熔断阈值（达到 15% 时发出严重告警并禁止新开仓）
+  max_drawdown_circuit_breaker: 0.15
+  # 触发回撤熔断后是否暂停新买入（仅允许卖出/风控减仓）
+  halt_buy_on_circuit_breaker: true
+  # 风控提醒日志输出路径
+  alert_log_path: "outputs/risk_alerts.log"
+
+report:
+  output_dir: "outputs"
+  # 年化无风险利率（用于夏普比率计算，默认 2%）
+  risk_free_rate: 0.02
+  # 每年交易日天数
+  trading_days_per_year: 252
+  save_plots: true
